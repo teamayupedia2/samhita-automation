@@ -1,6 +1,9 @@
 // Same API as the old Express server.js, as a Cloudflare Pages Function.
-// Secrets (Pages > Settings > Variables and Secrets): SANITY_PROJECT_ID, SANITY_TOKEN, REVIEW_USERS
+// Variables (Pages > Settings > Variables and secrets): SANITY_PROJECT_ID, SANITY_TOKEN, REVIEW_USERS
 // Optional: SANITY_DATASET (default production), SAMPLE_SIZE (default 5)
+
+const json = (body, status = 200) =>
+  new Response(JSON.stringify(body), {status, headers: {'Content-Type': 'application/json'}})
 
 const LIST = `*[_type == "chapter" && aiBatch.reviewStatus == "unreviewed" && !(_id in path("drafts.**"))]
   | order(aiBatch.generatedAt asc){_id, title, "units": aiBatch.units, "flagged": aiBatch.flagged}`
@@ -19,9 +22,6 @@ function pick(units, n) { // flagged units first, then random
   for (let i = rest.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [rest[i], rest[j]] = [rest[j], rest[i]] }
   return [...flagged, ...rest].slice(0, n)
 }
-
-const json = (body, status = 200) =>
-  new Response(JSON.stringify(body), {status, headers: {'Content-Type': 'application/json'}})
 
 export async function onRequest({request, env, data}) {
   const P = env.SANITY_PROJECT_ID, T = env.SANITY_TOKEN, D = env.SANITY_DATASET || 'production'
@@ -74,8 +74,8 @@ export async function onRequest({request, env, data}) {
   }
 
   try {
-    if (!P || !T) throw new Error('Set SANITY_PROJECT_ID and SANITY_TOKEN in Cloudflare Pages settings')
     const path = new URL(request.url).pathname.replace(/\/+$/, '')
+    if (!P || !T) throw new Error('Set SANITY_PROJECT_ID and SANITY_TOKEN in Cloudflare Pages settings')
     let m
     if (request.method === 'GET' && path === '/api/chapters') return json(await sq(LIST))
     if (request.method === 'GET' && (m = path.match(/^\/api\/chapters\/([^/]+)\/sample$/))) {

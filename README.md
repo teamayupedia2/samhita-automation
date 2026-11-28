@@ -33,10 +33,13 @@ Dashboard → Workers & Pages → Create → Pages → Connect to Git → pick t
 - Build command: `npm run build`
 - Build output directory: `dist`
 
-After the first deploy: Settings → Variables and Secrets (Production) → add **secrets**
-`SANITY_PROJECT_ID`, `SANITY_TOKEN`, `REVIEW_USERS` (`alice:pass1,bob:pass2`); optional `SANITY_DATASET`, `SAMPLE_SIZE`.
-Redeploy once. Your site is `https://<project>.pages.dev` (add a custom domain if you like) –
-set that as `APP_URL`. The Sanity token stays on Cloudflare; the browser never sees it.
+Do NOT add a `wrangler.toml` to the repo: it locks the dashboard's variables.
+After the first deploy: Settings → Variables and secrets (Production) → add
+`SANITY_PROJECT_ID` (Text), `SANITY_TOKEN` (Secret) and `REVIEW_USERS` (Text), e.g. `alice:pass1,bob:pass2`
+(letters/digits only, no spaces, no commas inside passwords). Optional: `SANITY_DATASET`, `SAMPLE_SIZE`.
+Redeploy. Opening the site shows a browser login popup; the username is saved as `reviewedBy`.
+If the page says "Setup problem: REVIEW_USERS is not set", the variable did not reach the deployment.
+Your site is `https://<project>.pages.dev` - set that as `APP_URL`.
 
 ## 4. WhatsApp (Evolution API)
 Evolution API keeps a live WhatsApp Web session, so it must run on a normal server/VPS (it cannot run on
