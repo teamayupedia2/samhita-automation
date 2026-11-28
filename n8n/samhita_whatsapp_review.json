@@ -1,0 +1,278 @@
+{
+  "name": "Samhita review -> WhatsApp (Evolution)",
+  "nodes": [
+    {
+      "id": "n1",
+      "name": "Job finished (webhook)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "samhita-review-hook",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "webhook-secret",
+          "name": "Webhook secret"
+        }
+      },
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "samhita-review",
+        "authentication": "headerAuth",
+        "options": {}
+      }
+    },
+    {
+      "id": "n2",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "1",
+              "name": "sanityProject",
+              "value": "YOUR_SANITY_PROJECT_ID",
+              "type": "string"
+            },
+            {
+              "id": "2",
+              "name": "dataset",
+              "value": "production",
+              "type": "string"
+            },
+            {
+              "id": "3",
+              "name": "evolutionUrl",
+              "value": "https://evo.yourdomain.com",
+              "type": "string"
+            },
+            {
+              "id": "4",
+              "name": "instance",
+              "value": "YOUR_EVOLUTION_INSTANCE",
+              "type": "string"
+            },
+            {
+              "id": "5",
+              "name": "reviewers",
+              "value": "919999999999,918888888888",
+              "type": "string"
+            },
+            {
+              "id": "6",
+              "name": "appUrl",
+              "value": "https://review.yourdomain.com",
+              "type": "string"
+            },
+            {
+              "id": "7",
+              "name": "reviewChapters",
+              "value": 1,
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n3",
+      "name": "Sanity review queue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "sanity-token",
+          "name": "Sanity token"
+        }
+      },
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://' + $json.sanityProject + '.api.sanity.io/v2024-01-01/data/query/' + $json.dataset }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "query",
+              "value": "={{ '{\"queue\": *[_type == \"chapter\" && aiBatch.reviewStatus == \"unreviewed\" && !defined(aiBatch.notifiedAt) && !(_id in path(\"drafts.**\"))] | order(aiBatch.generatedAt asc)[0...' + $json.reviewChapters + '] {_id, title, \"units\": aiBatch.units, \"flagged\": aiBatch.flagged}, \"backlog\": count(*[_type == \"chapter\" && aiBatch.reviewStatus == \"unreviewed\" && !(_id in path(\"drafts.**\"))]) }' }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "n4",
+      "name": "Build messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const cfg = $('Config').first().json;\nconst res = $input.first().json.result || {};\nconst queue = res.queue || [];\nif (!queue.length) return [];\nconst lines = queue.map(c => `• ${c.title} (${c.units} units, ${c.flagged} flagged)\\n${cfg.appUrl}/?chapter=${encodeURIComponent(c._id)}`);\nconst text = `📖 Samhita review – ${queue.length} chapter(s) today\\n(unreviewed backlog: ${res.backlog})\\n\\n${lines.join('\\n\\n')}\\n\\nOpen the link, check the random shlokas, then Approve or Reject.`;\nconst ids = queue.map(c => c._id);\nreturn String(cfg.reviewers).split(',').map(s => s.trim()).filter(Boolean).map(number => ({json: {number, text, ids}}));"
+      }
+    },
+    {
+      "id": "n5",
+      "name": "Evolution sendText",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "evolution-apikey",
+          "name": "Evolution apikey"
+        }
+      },
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.evolutionUrl + '/message/sendText/' + $('Config').first().json.instance }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({number: $json.number, text: $json.text}) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 4000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "n6",
+      "name": "Prepare notified",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const cfg = $('Config').first().json;\nconst ids = $('Build messages').first().json.ids;\nconst now = new Date().toISOString();\nreturn [{json: {\n  url: `https://${cfg.sanityProject}.api.sanity.io/v2024-01-01/data/mutate/${cfg.dataset}`,\n  body: {mutations: ids.map(id => ({patch: {id, set: {'aiBatch.notifiedAt': now}}}))}\n}}];"
+      }
+    },
+    {
+      "id": "n7",
+      "name": "Sanity mark notified",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "sanity-token",
+          "name": "Sanity token"
+        }
+      },
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Sanity review queue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanity review queue": {
+      "main": [
+        [
+          {
+            "node": "Build messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build messages": {
+      "main": [
+        [
+          {
+            "node": "Evolution sendText",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evolution sendText": {
+      "main": [
+        [
+          {
+            "node": "Prepare notified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare notified": {
+      "main": [
+        [
+          {
+            "node": "Sanity mark notified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Job finished (webhook)": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

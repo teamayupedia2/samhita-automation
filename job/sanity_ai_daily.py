@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""
+sanity_ai_daily.py - daily job for the Samhita Sanity dataset.
+
+For each chapter that still has verses/groups with an empty `sandhiviccheda`
+or `anvaya`, it asks Gemini (then DeepSeek as fallback) for sandhi-viccheda,
+anvaya and a translation, then writes the result into the LIVE (published)
+fields with reviewStatus = "unreviewed". It keeps going chapter after chapter
+until the daily quota of every key is used up (or --max-chapters is reached),
+then emails the reviewers the next N chapters to check (default 1).
+
+SAFE BY DESIGN
+  * Only EMPTY fields are filled. Existing text is never overwritten.
+  * A chapter is written only when ALL its units are done (partial work is
+    cached in .ai_cache/ and resumed next run).
+  * Chapters that have an open Studio draft are skipped (avoids clobbering).
+  * Writes use ifRevisionID, so a concurrent edit makes the write fail instead
+    of being silently overwritten.
+
+COMMANDS
+  python sanity_ai_daily.py --plan            # how many chapters fit today?
+  python sanity_ai_daily.py --run             # generate + notify
+  python sanity_ai_daily.py --run --max-chapters 5 --review-chapters 2
+  python sanity_ai_daily.py --run --no-notify   # WhatsApp/n8n sends the review message
+  python sanity_ai_daily.py --notify-only
+
+ENV (see CONFIG below)
+  SANITY_PROJECT_ID  SANITY_DATASET  SANITY_TOKEN (editor token)
+  GEMINI_API_KEYS=k1,k2   DEEPSEEK_API_KEYS=k1,k2   PROVIDERS=gemini,deepseek
+  GEMINI_MODEL  DEEPSEEK_MODEL  GEMINI_RPM  GEMINI_RPD  DEEPSEEK_RPM
+  BATCH_SIZE=8  TRANSLATION_LANGS=English,Hindi  CHAPTER_FILTER='samhitaCode=="CS"'
+  STUDIO_URL  REVIEWERS=a@x.com,b@y.com  SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASS MAIL_FROM
+  REVIEW_CHAPTERS_PER_DAY=1   MAX_CHAPTERS_PER_RUN=0 (0 = as many as quota allows)
+"""
+import argparse
+import json
+import math
+import os
+import re
+import smtplib
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from pathlib import Path
+
+import requests
+
+E = os.environ.get
+
+
+def _split(v):
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
+# ------------------------------------------------------------------ CONFIG
+PROJECT = E("SANITY_PROJECT_ID")
+DATASET = E("SANITY_DATASET", "production")
+TOKEN = E("SANITY_TOKEN")
+API_VER = "2024-01-01"
+STUDIO_URL = E("STUDIO_URL", "").rstrip("/")
+EXTRA_FILTER = E("CHAPTER_FILTER", "")          # extra GROQ condition, e.g. samhitaCode == "CS"
+BATCH = int(E("BATCH_SIZE", "8"))                # verses per AI request (bigger = more chapters/day)
+LANGS = _split(E("TRANSLATION_LANGS", "English"))
+PROVIDERS = _split(E("PROVIDERS", "gemini,deepseek"))
+KEYS = {"gemini": _split(E("GEMINI_API_KEYS")), "deepseek": _split(E("DEEPSEEK_API_KEYS"))}
+MODELS = {"gemini": E("GEMINI_MODEL", "gemini-2.5-flash"), "deepseek": E("DEEPSEEK_MODEL", "deepseek-chat")}
+RPM = {"gemini": int(E("GEMINI_RPM", "5")), "deepseek": int(E("DEEPSEEK_RPM", "30"))}
+GEMINI_RPD = int(E("GEMINI_RPD", "0"))           # per key/project, from AI Studio > Rate limit
+CACHE = Path(E("CACHE_DIR", ".ai_cache"))
+
+# Thresholds calibrated on the 20 hand-verified verses (sandhi 0.98-1.06, anvaya 0.94-1.13).
+SANDHI_RATIO = (0.90, 1.20)
+ANVAYA_RATIO = (0.80, 1.30)
+
+
+def log(*a):
+    print(datetime.now().strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ SANITY
+def _api():
+    return f"https://{PROJECT}.api.sanity.io/v{API_VER}"
+
+
+def _auth():
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+def groq(query, params=None):
+    q = {"query": query}
+    for k, v in (params or {}).items():
+        q[f"${k}"] = json.dumps(v)
+    r = requests.get(f"{_api()}/data/query/{DATASET}", params=q, headers=_auth(), timeout=60)
+    r.raise_for_status()
+    return r.json()["result"]
+
+
+def mutate(mutations):
+    r = requests.post(f"{_api()}/data/mutate/{DATASET}", headers=_auth(),
+                      json={"mutations": mutations}, timeout=120)
+    if r.status_code >= 400:
+        raise RuntimeError(f"Sanity mutate {r.status_code}: {r.text[:400]}")
+
+
+EMPTY = '(!defined({f}) || {f} == "")'
+_NEED = 'defined(mula) && mula != "" && (' + EMPTY.format(f="sandhiviccheda") + " || " + EMPTY.format(f="anvaya") + ")"
+PENDING_Q = f"""*[_type == "chapter" && !(_id in path("drafts.**")) {('&& (' + EXTRA_FILTER + ')') if EXTRA_FILTER else ''}]
+ {{_id, title, samhitaCode, sthana, chapter,
+   "units": count(verses[coalesce(isGrouped, false) == false && {_NEED}]) + count(groups[{_NEED}])}}
+ [units > 0] | order(samhitaCode asc, sthana asc, chapter asc)"""
+
+CHAPTER_Q = """*[_id == $id][0]{_id, _rev, title,
+ "hasDraft": count(*[_id == "drafts." + ^._id]) > 0,
+ verses[]{_key, citation, verseNumber, isGrouped, mula, sandhiviccheda, anvaya, translations[]{language}},
+ groups[]{_key, citation, mula, sandhiviccheda, anvaya, translations[]{language}}}"""
+
+
+def needs(u):
+    return bool((u.get("mula") or "").strip()) and not (
+        (u.get("sandhiviccheda") or "").strip() and (u.get("anvaya") or "").strip()
+    )
+
+
+# ------------------------------------------------------------------ PROMPT
+SYSTEM = """You are an expert in Sanskrit grammar and the Ayurvedic Samhitas (Charaka, Sushruta, Ashtanga Hridaya, etc.).
+For every verse you receive (Devanagari), return:
+  sandhiviccheda - the verse with sandhi undone. Words separated by single spaces, compound members joined by a hyphen.
+    Restore the underlying letters: visarga (सः not स), final म् for anusvara (देहम् not देहं), avagraha (अ), undo
+    consonant/vowel sandhi. Keep the SAME line breaks as the input verse. Keep the closing danda marks (।, ॥).
+  anvaya - prose order. Rejoin compounds (no hyphens). Subordinate/relative clause (यत्र, यथा, यः) first, then the
+    main clause; inside a clause: subject with its modifiers, other karakas, predicate, verb last. Words not in the
+    verse that are needed to complete the sense go in round brackets, e.g. (भवति), (पुरुषेण). End with ।
+  translations - an object with one entry per requested language, a faithful sentence or two, no commentary.
+  uncertain - true if you are unsure about the split, a compound, or the reading; otherwise false.
+Never invent words that are not in the verse (except bracketed supplied words in the anvaya).
+Return ONLY JSON: {"results":[{"key":"...","sandhiviccheda":"...","anvaya":"...","translations":{"English":"..."},"uncertain":false}]}
+
+Examples (verified by a scholar):
+mula: आयुः कामयमानेन धर्मार्थसुखसाधनम् ।\\nआयुर्वेदोपदेशेषु विधेयः परमादरः ॥
+sandhiviccheda: आयुः कामयमानेन धर्म-अर्थ-सुख-साधनम्\\nआयुः-वेद-उपदेशेषु विधेयः परम-आदरः ॥
+anvaya: धर्मार्थसुखसाधनम् आयुः कामयमानेन (पुरुषेण) आयुर्वेदोपदेशेषु परमादरः विधेयः।
+
+mula: आयुर्हिताहितं व्याधेर्निदानं शमनं तथा ।\\nविद्यते यत्र विद्वद्भिः स आयुर्वेद उच्यते ॥
+sandhiviccheda: आयुः हित-अहितम् व्याधेः निदानम् शमनम् तथा\\nविद्यते यत्र विद्वद्भिः सः आयुः-वेदः उच्यते ॥
+anvaya: यत्र आयुः हिताहितम् तथा व्याधेः निदानम् शमनम् विद्यते, सः विद्वद्भिः आयुर्वेदः उच्यते।"""
+
+
+# ------------------------------------------------------------------ VALIDATION
+def _norm(s):
+    return re.sub(r"[\s\-()\u0964\u0965|,;:.\d]", "", s or "")
+
+
+def _outside_brackets(s):
+    return re.sub(r"\([^)]*\)", "", s or "")
+
+
+def quality_flags(mula, sandhi, anvaya, uncertain):
+    f = []
+    if re.search(r"[A-Za-z]", sandhi + _outside_brackets(anvaya)):
+        f.append("latin-chars")
+    m = len(_norm(mula)) or 1
+    r = len(_norm(sandhi)) / m
+    if not SANDHI_RATIO[0] <= r <= SANDHI_RATIO[1]:
+        f.append("sandhi-length")
+    r = len(_norm(_outside_brackets(anvaya))) / m
+    if not ANVAYA_RATIO[0] <= r <= ANVAYA_RATIO[1]:
+        f.append("anvaya-length")
+    if sandhi.count("\n") < (mula or "").strip().count("\n"):   # fewer lines than the verse = suspicious
+        f.append("line-count")
+    if uncertain:
+        f.append("ai-uncertain")
+    return f
+
+
+def parse_validate(data, ids_to_mula):
+    """data: parsed JSON from the model. Raises ValueError if unusable."""
+    rows = {r.get("key"): r for r in (data.get("results") or []) if isinstance(r, dict)}
+    out = {}
+    for key, mula in ids_to_mula.items():
+        r = rows.get(key)
+        if not r:
+            raise ValueError(f"missing result for {key}")
+        sandhi = (r.get("sandhiviccheda") or "").replace("\\n", "\n").strip()
+        anvaya = (r.get("anvaya") or "").replace("\\n", "\n").strip()
+        if not sandhi or not anvaya:
+            raise ValueError(f"empty sandhi/anvaya for {key}")
+        tr = r.get("translations") if isinstance(r.get("translations"), dict) else {}
+        out[key] = {
+            "sandhiviccheda": sandhi,
+            "anvaya": anvaya,
+            "translations": {k: str(v).strip() for k, v in tr.items() if str(v).strip()},
+            "flags": quality_flags(mula, sandhi, anvaya, bool(r.get("uncertain"))),
+        }
+    return out
+
+
+# ------------------------------------------------------------------ AI PROVIDERS
+class KeyDead(Exception):
+    """Key is out of daily quota / invalid / no balance: stop using it this run."""
+
+
+class Exhausted(Exception):
+    """Every key of every provider is used up."""
+
+
+class Pool:
+    def __init__(self):
+        self.dead, self.last, self.rr = set(), {}, {p: 0 for p in PROVIDERS}
+
+    def next(self, provider):
+        keys = [k for k in KEYS.get(provider, []) if (provider, k) not in self.dead]
+        if not keys:
+            return None
+        k = keys[self.rr[provider] % len(keys)]
+        self.rr[provider] += 1
+        return k
+
+    def pace(self, provider, key):
+        wait = self.last.get(key, 0) + 60.0 / max(RPM[provider], 1) - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        self.last[key] = time.time()
+
+
+POOL = Pool()
+
+
+def _post_gemini(key, system, user):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODELS['gemini']}:generateContent"
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+    }
+    return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=240)
+
+
+def _post_deepseek(key, system, user):
+    body = {
+        "model": MODELS["deepseek"],
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.2,
+    }
+    return requests.post("https://api.deepseek.com/chat/completions",
+                         headers={"Authorization": f"Bearer {key}"}, json=body, timeout=240)
+
+
+def _extract(provider, j):
+    if provider == "gemini":
+        text = j["candidates"][0]["content"]["parts"][0]["text"]
+    else:
+        text = j["choices"][0]["message"]["content"]
+    return json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip()).strip())
+
+
+def request_json(provider, key, user):
+    post = _post_gemini if provider == "gemini" else _post_deepseek
+    for attempt in range(4):
+        POOL.pace(provider, key)
+        r = post(key, SYSTEM, user)
+        if r.status_code == 200:
+            return _extract(provider, r.json())
+        low = r.text.lower()
+        if r.status_code in (401, 402, 403):
+            raise KeyDead(f"{provider} HTTP {r.status_code}")
+        if r.status_code == 429 and ("perday" in low or "per day" in low or "daily" in low):
+            raise KeyDead(f"{provider} daily quota used")
+        if r.status_code in (429, 500, 502, 503, 504):
+            time.sleep(min(90, 15 * 2 ** attempt))
+            continue
+        raise RuntimeError(f"{provider} HTTP {r.status_code}: {r.text[:300]}")
+    raise KeyDead(f"{provider} persistently rate-limited")
+
+
+def generate(batch):
+    """batch: list of (id, mula). Returns (provider, {id: result})."""
+    payload = json.dumps({"languages": LANGS, "verses": [{"key": k, "mula": m} for k, m in batch]},
+                         ensure_ascii=False)
+    ids = dict(batch)
+    for provider in PROVIDERS:
+        while True:
+            key = POOL.next(provider)
+            if key is None:
+                break
+            try:
+                return provider, parse_validate(request_json(provider, key, payload), ids)
+            except KeyDead as e:
+                log("key retired:", e)
+                POOL.dead.add((provider, key))
+            except (ValueError, KeyError, IndexError, json.JSONDecodeError) as e:
+                log(f"{provider} bad output ({e}); trying next provider")
+                break
+    raise Exhausted()
+
+
+# ------------------------------------------------------------------ CHAPTER WORK
+def _cache_path(cid):
+    CACHE.mkdir(exist_ok=True)
+    return CACHE / (re.sub(r"[^\w.-]", "_", cid) + ".json")
+
+
+def build_mutations(ch, units, results):
+    """Fill EMPTY fields only. units: [(id, kind, unit)], results: {id: result}."""
+    now = datetime.now(timezone.utc).isoformat()
+    cid, ensure, sets, inserts = ch["_id"], {}, {}, []
+    flagged, providers = 0, set()
+    for uid, kind, u in units:
+        r = results[uid]
+        base = f'{kind}[_key=="{u["_key"]}"]'
+        providers.add(r["provider"])
+        if r["flags"]:
+            flagged += 1
+        meta = {"source": f"ai-{r['provider']}", "modelVersion": MODELS[r["provider"]],
+                "reviewStatus": "unreviewed", "importedAt": now, "qualityFlags": r["flags"]}
+        if not (u.get("sandhiviccheda") or "").strip():
+            ensure[f"{base}.analysisMeta"] = {}
+            sets[f"{base}.sandhiviccheda"] = r["sandhiviccheda"]
+            for k, v in meta.items():
+                sets[f"{base}.analysisMeta.{k}"] = v
+        if not (u.get("anvaya") or "").strip():
+            ensure[f"{base}.anvayaMeta"] = {}
+            sets[f"{base}.anvaya"] = r["anvaya"]
+            for k, v in meta.items():
+                if k != "modelVersion":
+                    sets[f"{base}.anvayaMeta.{k}"] = v
+        have = {t.get("language") for t in (u.get("translations") or [])}
+        items = [{"_key": uuid.uuid4().hex[:12], "_type": "translation", "language": lang,
+                  "author": f"AI ({r['provider']})", "text": txt}
+                 for lang, txt in r["translations"].items() if lang in LANGS and lang not in have]
+        if items:
+            ensure[f"{base}.translations"] = []
+            inserts.append({"patch": {"id": cid, "insert": {"after": f"{base}.translations[-1]", "items": items}}})
+    batch_meta = {"generatedAt": now, "units": len(units), "flagged": flagged,
+                  "provider": ",".join(sorted(providers)), "reviewStatus": "unreviewed"}
+    # ifRevisionID makes the whole write fail if someone edited the chapter meanwhile.
+    muts = []
+    if ensure:
+        muts.append({"patch": {"id": cid, "ifRevisionID": ch["_rev"], "setIfMissing": ensure}})
+        muts.append({"patch": {"id": cid, "set": sets}})
+    else:
+        muts.append({"patch": {"id": cid, "ifRevisionID": ch["_rev"], "set": sets}})
+    muts += inserts
+    muts.append({"patch": {"id": cid, "set": {"aiBatch": batch_meta}}})
+    return muts, flagged
+
+
+def run_chapter(cid):
+    ch = groq(CHAPTER_Q, {"id": cid})
+    if ch.get("hasDraft"):
+        log(f"skip {ch['title']}: open Studio draft")
+        return None
+    units = [(f"verses:{v['_key']}", "verses", v) for v in (ch.get("verses") or [])
+             if not v.get("isGrouped") and needs(v)]
+    units += [(f"groups:{g['_key']}", "groups", g) for g in (ch.get("groups") or []) if needs(g)]
+    cp = _cache_path(cid)
+    cache = json.loads(cp.read_text("utf-8")) if cp.exists() else {}
+    todo = [x for x in units if x[0] not in cache]
+    log(f"{ch['title']}: {len(units)} units, {len(todo)} to generate")
+    for i in range(0, len(todo), BATCH):
+        part = todo[i:i + BATCH]
+        provider, res = generate([(uid, u["mula"]) for uid, _, u in part])
+        for uid, r in res.items():
+            r["provider"] = provider
+            cache[uid] = r
+        cp.write_text(json.dumps(cache, ensure_ascii=False), "utf-8")   # survive quota stops
+    muts, flagged = build_mutations(ch, units, cache)
+    mutate(muts)
+    cp.unlink(missing_ok=True)
+    log(f"  written live: {len(units)} units, {flagged} flagged")
+    return {"id": cid, "title": ch["title"], "units": len(units), "flagged": flagged}
+
+
+# ------------------------------------------------------------------ PLAN
+def plan():
+    pending = groq(PENDING_Q)
+    if not pending:
+        print("Nothing pending.")
+        return
+    reqs = [math.ceil(c["units"] / BATCH) for c in pending]
+    avg = sum(reqs) / len(reqs)
+    print(f"Pending chapters: {len(pending)}   (batch size {BATCH} verses/request)")
+    print(f"Average requests per chapter: {avg:.1f}")
+    gkeys = len(KEYS["gemini"])
+    if GEMINI_RPD and gkeys:
+        budget = int(GEMINI_RPD * gkeys * 0.9)        # 10% headroom for retries
+        used = n = 0
+        for q in reqs:
+            if used + q > budget:
+                break
+            used += q
+            n += 1
+        print(f"Gemini budget today: {GEMINI_RPD} RPD x {gkeys} key(s) x 0.9 = {budget} requests")
+        print(f"=> about {n} chapter(s) fit today ({used} requests), using the next chapters in order")
+        print(f"   pacing at {RPM['gemini']} RPM per key ~ {used * 60 / (RPM['gemini'] * gkeys) / 60:.0f} min")
+        print("   (assumes each key is a separate Google project; keys in one project share one quota)")
+    else:
+        print("Set GEMINI_RPD (AI Studio > Rate limit, per project) and GEMINI_API_KEYS for a daily estimate.")
+
+
+# ------------------------------------------------------------------ NOTIFY
+def notify(n, generated=()):
+    q = f"""{{"queue": *[_type == "chapter" && aiBatch.reviewStatus == "unreviewed" && !defined(aiBatch.notifiedAt)
+        && !(_id in path("drafts.**"))] | order(aiBatch.generatedAt asc)[0...{int(n)}]
+        {{_id, title, "units": aiBatch.units, "flagged": aiBatch.flagged}},
+      "backlog": count(*[_type == "chapter" && aiBatch.reviewStatus == "unreviewed" && !(_id in path("drafts.**"))])}}"""
+    res = groq(q)
+    queue = res["queue"]
+    if not queue:
+        log("notify: nothing to review today")
+        return
+    lines = [f"{len(queue)} chapter(s) to review today (backlog of unreviewed chapters: {res['backlog']}):", ""]
+    for c in queue:
+        link = f"{STUDIO_URL}/intent/edit/id={c['_id']};type=chapter/" if STUDIO_URL else c["_id"]
+        lines.append(f"- {c['title']}  ({c['units']} units, {c['flagged']} flagged)  {link}")
+    lines += ["", "Open the chapter in Studio and use 'Review AI sample' to check random shlokas and approve or reject."]
+    if generated:
+        lines += ["", f"Generated by today's run: {len(generated)} chapter(s)."]
+    body = "\n".join(lines)
+    reviewers = _split(E("REVIEWERS"))
+    if reviewers and E("SMTP_HOST"):
+        msg = EmailMessage()
+        msg["Subject"] = f"Samhita review: {len(queue)} chapter(s) today"
+        msg["From"] = E("MAIL_FROM", E("SMTP_USER", "noreply@localhost"))
+        msg["To"] = ", ".join(reviewers)
+        msg.set_content(body)
+        with smtplib.SMTP(E("SMTP_HOST"), int(E("SMTP_PORT", "587"))) as s:
+            s.starttls()
+            if E("SMTP_USER"):
+                s.login(E("SMTP_USER"), E("SMTP_PASS", ""))
+            s.send_message(msg)
+        log("review email sent to", reviewers)
+    else:
+        print(body)   # no SMTP configured: just print
+    now = datetime.now(timezone.utc).isoformat()
+    mutate([{"patch": {"id": c["_id"], "set": {"aiBatch.notifiedAt": now}}} for c in queue])
+
+
+# ------------------------------------------------------------------ N8N HOOK
+def ping_n8n(done):
+    """Tell n8n the job finished, so it sends the WhatsApp review message."""
+    url = E("N8N_WEBHOOK_URL")
+    if not url:
+        return
+    try:
+        r = requests.post(url, json={"generated": len(done)}, timeout=30,
+                          headers={E("N8N_WEBHOOK_HEADER", "X-Secret"): E("N8N_WEBHOOK_SECRET", "")})
+        r.raise_for_status()
+        log("n8n notified")
+    except Exception as e:
+        log("n8n webhook failed:", e)
+
+
+# ------------------------------------------------------------------ MAIN
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--run", action="store_true")
+    ap.add_argument("--notify-only", action="store_true")
+    ap.add_argument("--no-notify", action="store_true", help="skip the email step (use n8n/WhatsApp instead)")
+    ap.add_argument("--max-chapters", type=int, default=int(E("MAX_CHAPTERS_PER_RUN", "0")))
+    ap.add_argument("--review-chapters", type=int, default=int(E("REVIEW_CHAPTERS_PER_DAY", "1")))
+    a = ap.parse_args()
+    if not (PROJECT and TOKEN):
+        sys.exit("Set SANITY_PROJECT_ID and SANITY_TOKEN")
+    if a.plan:
+        return plan()
+    if a.notify_only:
+        return notify(a.review_chapters)
+    if not a.run:
+        ap.error("choose --plan, --run or --notify-only")
+    done = []
+    for c in groq(PENDING_Q):
+        if a.max_chapters and len(done) >= a.max_chapters:
+            break
+        try:
+            r = run_chapter(c["_id"])
+            if r:
+                done.append(r)
+        except Exhausted:
+            log("all keys/providers out of quota for today; stopping (progress is cached)")
+            break
+        except Exception as e:                       # one bad chapter must not stop the rest
+            log(f"chapter {c['title']} failed: {e}")
+    log(f"chapters completed this run: {len(done)}")
+    if not a.no_notify:
+        notify(a.review_chapters, done)
+    ping_n8n(done)
+
+
+if __name__ == "__main__":
+    main()

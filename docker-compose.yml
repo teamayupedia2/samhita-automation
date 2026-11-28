@@ -1,0 +1,14 @@
+# One-time setup:  cp .env.example .env  (fill it)  &&  docker compose up -d --build
+services:
+  review-app:               # the review website (port 3000, localhost only -> put your HTTPS proxy in front)
+    build: ./review-app
+    restart: unless-stopped
+    env_file: .env
+    ports: ["127.0.0.1:3000:3000"]
+  ai-job:                   # wakes up daily, generates, writes to Sanity, then pings n8n
+    build: ./job
+    restart: unless-stopped
+    env_file: .env
+    volumes: ["job-cache:/app/.ai_cache"]
+volumes:
+  job-cache: {}

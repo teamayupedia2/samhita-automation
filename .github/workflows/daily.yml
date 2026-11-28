@@ -1,0 +1,73 @@
+name: Samhita daily AI job
+
+on:
+  schedule:
+    - cron: "0 9 * * *"        # 09:00 UTC daily (after Gemini's quota reset)
+  workflow_dispatch:           # "Run workflow" button for a manual test
+
+concurrency:
+  group: samhita-daily
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340       # GitHub hard limit is 360
+    env:
+      CACHE_DIR: ${{ github.workspace }}/.ai_cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests
+
+      # Progress cache so a quota stop resumes tomorrow (replaces the docker volume)
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ai_cache
+          key: samhita-cache-${{ github.run_id }}
+          restore-keys: samhita-cache-
+
+      - name: Generate
+        run: python job/sanity_ai_daily.py --run --no-notify
+        env:
+          SANITY_PROJECT_ID: ${{ secrets.SANITY_PROJECT_ID }}
+          SANITY_TOKEN: ${{ secrets.SANITY_TOKEN }}
+          SANITY_DATASET: ${{ vars.SANITY_DATASET || 'production' }}
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          DEEPSEEK_API_KEYS: ${{ secrets.DEEPSEEK_API_KEYS }}
+          PROVIDERS: ${{ vars.PROVIDERS || 'gemini,deepseek' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_RPM: ${{ vars.GEMINI_RPM || '5' }}
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL || 'deepseek-chat' }}
+          BATCH_SIZE: ${{ vars.BATCH_SIZE || '8' }}
+          TRANSLATION_LANGS: ${{ vars.TRANSLATION_LANGS || 'English' }}
+          CHAPTER_FILTER: ${{ vars.CHAPTER_FILTER }}
+          MAX_CHAPTERS_PER_RUN: ${{ vars.MAX_CHAPTERS_PER_RUN || '0' }}
+          # optional: keep using n8n if you host it somewhere
+          N8N_WEBHOOK_URL: ${{ secrets.N8N_WEBHOOK_URL }}
+          N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .ai_cache
+          key: samhita-cache-${{ github.run_id }}
+
+      # Replaces the n8n workflow: WhatsApp message via Evolution API
+      - name: WhatsApp review message
+        if: ${{ vars.EVOLUTION_URL != '' }}
+        run: python job/notify_whatsapp.py
+        env:
+          SANITY_PROJECT_ID: ${{ secrets.SANITY_PROJECT_ID }}
+          SANITY_TOKEN: ${{ secrets.SANITY_TOKEN }}
+          SANITY_DATASET: ${{ vars.SANITY_DATASET || 'production' }}
+          EVOLUTION_URL: ${{ vars.EVOLUTION_URL }}
+          EVOLUTION_INSTANCE: ${{ vars.EVOLUTION_INSTANCE }}
+          EVOLUTION_APIKEY: ${{ secrets.EVOLUTION_APIKEY }}
+          REVIEWER_NUMBERS: ${{ vars.REVIEWER_NUMBERS }}
+          APP_URL: ${{ vars.APP_URL }}
+          REVIEW_CHAPTERS_PER_DAY: ${{ vars.REVIEW_CHAPTERS_PER_DAY || '1' }}
