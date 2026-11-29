@@ -65,7 +65,7 @@ BATCH = int(E("BATCH_SIZE", "8"))                # verses per AI request (bigger
 LANGS = _split(E("TRANSLATION_LANGS", "English"))
 PROVIDERS = _split(E("PROVIDERS", "gemini,deepseek"))
 KEYS = {"gemini": _split(E("GEMINI_API_KEYS")), "deepseek": _split(E("DEEPSEEK_API_KEYS"))}
-MODELS = {"gemini": E("GEMINI_MODEL", "gemini-2.5-flash"), "deepseek": E("DEEPSEEK_MODEL", "deepseek-chat")}
+MODELS = {"gemini": E("GEMINI_MODEL", "gemini-3.8-flash"), "deepseek": E("DEEPSEEK_MODEL", "deepseek-chat")}
 RPM = {"gemini": int(E("GEMINI_RPM", "5")), "deepseek": int(E("DEEPSEEK_RPM", "30"))}
 GEMINI_RPD = int(E("GEMINI_RPD", "0"))           # per key/project, from AI Studio > Rate limit
 CACHE = Path(E("CACHE_DIR", ".ai_cache"))
@@ -201,6 +201,10 @@ class KeyDead(Exception):
     """Key is out of daily quota / invalid / no balance: stop using it this run."""
 
 
+class FatalConfig(Exception):
+    """Wrong model name / endpoint: retrying every chapter is pointless, stop the run."""
+
+
 class Exhausted(Exception):
     """Every key of every provider is used up."""
 
@@ -232,7 +236,7 @@ def _post_gemini(key, system, user):
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+        "generationConfig": {"responseMimeType": "application/json"},
     }
     return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=240)
 
@@ -264,6 +268,9 @@ def request_json(provider, key, user):
         if r.status_code == 200:
             return _extract(provider, r.json())
         low = r.text.lower()
+        if r.status_code == 404:
+            raise FatalConfig(f"{provider} model '{MODELS[provider]}' not found/unavailable. "
+                              f"Set the {provider.upper()}_MODEL variable to a current model. {r.text[:200]}")
         if r.status_code in (401, 402, 403):
             raise KeyDead(f"{provider} HTTP {r.status_code}")
         if r.status_code == 429 and ("perday" in low or "per day" in low or "daily" in low):
@@ -482,6 +489,9 @@ def main():
         except Exhausted:
             log("all keys/providers out of quota for today; stopping (progress is cached)")
             break
+        except FatalConfig as e:
+            log("FATAL:", e)
+            sys.exit(1)
         except Exception as e:                       # one bad chapter must not stop the rest
             log(f"chapter {c['title']} failed: {e}")
     log(f"chapters completed this run: {len(done)}")
