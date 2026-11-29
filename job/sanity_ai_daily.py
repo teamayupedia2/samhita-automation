@@ -225,10 +225,13 @@ class Exhausted(Exception):
     """Every key of every provider is used up."""
 
 
+COOLDOWN = int(E("OVERLOAD_COOLDOWN_SECONDS", "150"))   # how long an overloaded model is skipped before retrying
+
+
 class Pool:
     def __init__(self):
         self.dead, self.last, self.rr = set(), {}, {p: 0 for p in PROVIDERS}
-        self.model_cool = {}
+        self.model_cool, self.waited = {}, 0.0
         self.dead_models, self.notfound = {}, set()   # (provider, key, model) -> unusable until time / (provider, model)
 
     def next(self, provider):
@@ -238,6 +241,15 @@ class Pool:
         k = keys[self.rr[provider] % len(keys)]
         self.rr[provider] += 1
         return k
+
+    def order(self, provider):
+        """Live keys, rotated by one each call so work is spread over all keys."""
+        keys = [k for k in KEYS.get(provider, []) if (provider, k) not in self.dead]
+        if not keys:
+            return []
+        i = self.rr[provider] % len(keys)
+        self.rr[provider] += 1
+        return keys[i:] + keys[:i]
 
     def pace(self, provider, key):
         wait = self.last.get(key, 0) + 60.0 / max(RPM[provider], 1) - time.time()
@@ -296,7 +308,7 @@ def request_json(provider, key, user, model=None):
             timeouts += 1
             log(f"{provider}/{model} request error ({type(e).__name__}), attempt {attempt + 1}/3")
             if timeouts >= 2:
-                raise ModelDead("timing out", cooldown=600, everyone=True)
+                raise ModelDead("timing out", cooldown=COOLDOWN, everyone=True)
             time.sleep(10)
             continue
         if r.status_code == 200:
@@ -318,54 +330,76 @@ def request_json(provider, key, user, model=None):
             time.sleep(min(60, 10 * 2 ** attempt))
             continue
         raise RuntimeError(f"{provider}/{model} HTTP {r.status_code}: {r.text[:300]}")
-    raise ModelDead("persistently rate-limited / overloaded", cooldown=600, everyone=overloaded)
+    raise ModelDead("persistently rate-limited / overloaded", cooldown=COOLDOWN, everyone=overloaded)
+
+
+FOREVER = 10 ** 9
+MAX_WAIT = int(E("OVERLOAD_WAIT_MINUTES", "30")) * 60     # total time per run to wait out temporary overload
+
+
+def _unusable_for(provider, key, model):
+    """Seconds until this model works again on this key (FOREVER = for the rest of the run)."""
+    return max(POOL.dead_models.get((provider, key, model), 0), POOL.model_cool.get((provider, model), 0)) - time.time()
 
 
 def generate(batch):
-    """batch: list of (id, mula). Returns (provider, {id: result}). Per key: tries each model in MODEL_CHAIN
-    before moving to the next key; after all keys, the next provider."""
+    """batch: list of (id, mula). Returns (provider, {id: result}).
+    Per key: tries each model of MODEL_CHAIN before moving to the next key. If everything is only
+    TEMPORARILY unavailable (overload / per-minute limits) it waits and retries instead of giving up."""
     payload = json.dumps({"languages": LANGS, "verses": [{"key": k, "mula": m} for k, m in batch]},
                          ensure_ascii=False)
     ids = dict(batch)
-    for provider in PROVIDERS:
-        chain = MODEL_CHAIN[provider]
-        bad_output = False
-        while not bad_output:
-            key = POOL.next(provider)
-            if key is None:
-                break
-            for model in chain:
-                if (POOL.dead_models.get((provider, key, model), 0) > time.time()
-                        or POOL.model_cool.get((provider, model), 0) > time.time()):
-                    continue
-                try:
-                    res = parse_validate(request_json(provider, key, payload, model), ids)
-                    for r in res.values():
-                        r["model"] = model
-                    return provider, res
-                except ModelDead as e:
-                    log(f"{provider}/{model} skipped on this key: {e}")
-                    until = time.time() + (e.cooldown or 10 ** 9)
-                    POOL.dead_models[(provider, key, model)] = until
-                    if e.everyone:
-                        POOL.model_cool[(provider, model)] = until
-                    if isinstance(e, ModelNotFound):
-                        POOL.notfound.add((provider, model))
-                        if all((provider, m) in POOL.notfound for m in chain):
-                            raise FatalConfig(f"None of the {provider} models exist: {chain}. "
-                                              f"Set {provider.upper()}_MODEL / {provider.upper()}_FALLBACK_MODELS to current model ids.")
-                except KeyDead as e:
-                    log("key retired:", e)
-                    POOL.dead.add((provider, key))
+    while True:
+        soonest = None
+        for provider in PROVIDERS:
+            chain = MODEL_CHAIN[provider]
+            bad_output = False
+            for key in POOL.order(provider):
+                for model in chain:
+                    if _unusable_for(provider, key, model) > 0:
+                        continue
+                    try:
+                        res = parse_validate(request_json(provider, key, payload, model), ids)
+                        for r in res.values():
+                            r["model"] = model
+                        return provider, res
+                    except ModelDead as e:
+                        log(f"{provider}/{model} skipped on this key: {e}")
+                        until = time.time() + (e.cooldown or FOREVER)
+                        POOL.dead_models[(provider, key, model)] = until
+                        if e.everyone and len(chain) > 1:      # overloaded for all keys: let the next model take over
+                            POOL.model_cool[(provider, model)] = until
+                        if isinstance(e, ModelNotFound):
+                            POOL.notfound.add((provider, model))
+                            if all((provider, m) in POOL.notfound for m in chain):
+                                raise FatalConfig(f"None of the {provider} models exist: {chain}. Set "
+                                                  f"{provider.upper()}_MODEL / {provider.upper()}_FALLBACK_MODELS to current model ids.")
+                    except KeyDead as e:
+                        log("key retired:", e)
+                        POOL.dead.add((provider, key))
+                        break
+                    except (ValueError, KeyError, IndexError, json.JSONDecodeError) as e:
+                        log(f"{provider}/{model} bad output ({e}); trying next provider")
+                        bad_output = True
+                        break
+                else:
+                    waits = [_unusable_for(provider, key, m) for m in chain]
+                    temp = [w for w in waits if w < FOREVER / 2]
+                    if temp:                                    # only temporarily unavailable: keep the key
+                        soonest = min(temp + ([soonest] if soonest is not None else []))
+                    else:
+                        log(f"key retired: all {provider} models used up on it")
+                        POOL.dead.add((provider, key))
+                if bad_output:
                     break
-                except (ValueError, KeyError, IndexError, json.JSONDecodeError) as e:
-                    log(f"{provider}/{model} bad output ({e}); trying next provider")
-                    bad_output = True
-                    break
-            else:
-                log(f"key retired: all {provider} models unavailable on it")
-                POOL.dead.add((provider, key))
-    raise Exhausted()
+        if soonest is not None and POOL.waited < MAX_WAIT:
+            wait = min(max(soonest, 5), 120)
+            POOL.waited += wait
+            log(f"all keys/models temporarily overloaded; waiting {int(wait)}s "
+                f"({int(POOL.waited / 60)}/{MAX_WAIT // 60} min of waiting used)")
+            time.sleep(wait)
+            continue
+        raise Exhausted()
 
 
 # ------------------------------------------------------------------ CHAPTER WORK
