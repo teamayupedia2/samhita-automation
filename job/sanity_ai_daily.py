@@ -577,6 +577,9 @@ def main():
         return notify(a.review_chapters)
     if not a.run:
         ap.error("choose --plan, --run or --notify-only")
+    log("config: " + " | ".join(f"{p}: {len(KEYS[p])} key(s), models {MODEL_CHAIN[p]}" for p in PROVIDERS)
+        + f" | batch {BATCH} | languages {LANGS} | thinking {E('GEMINI_THINKING_LEVEL') or 'default'}"
+        + f" | timeout {E('GEMINI_TIMEOUT', '240')}s | rpm/key {RPM['gemini']}")
     done = []
     for c in groq(PENDING_Q):
         if a.max_chapters and len(done) >= a.max_chapters:
