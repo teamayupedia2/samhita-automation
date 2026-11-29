@@ -66,6 +66,9 @@ LANGS = _split(E("TRANSLATION_LANGS", "English"))
 PROVIDERS = _split(E("PROVIDERS", "gemini,deepseek"))
 KEYS = {"gemini": _split(E("GEMINI_API_KEYS")), "deepseek": _split(E("DEEPSEEK_API_KEYS"))}
 MODELS = {"gemini": E("GEMINI_MODEL", "gemini-3.8-flash"), "deepseek": E("DEEPSEEK_MODEL", "deepseek-chat")}
+# Models tried in this order on the SAME key before moving to the next key (quota is per model).
+MODEL_CHAIN = {"gemini": [MODELS["gemini"]] + [m for m in _split(E("GEMINI_FALLBACK_MODELS")) if m != MODELS["gemini"]],
+               "deepseek": [MODELS["deepseek"]]}
 RPM = {"gemini": int(E("GEMINI_RPM", "5")), "deepseek": int(E("DEEPSEEK_RPM", "30"))}
 GEMINI_RPD = int(E("GEMINI_RPD", "0"))           # per key/project, from AI Studio > Rate limit
 CACHE = Path(E("CACHE_DIR", ".ai_cache"))
@@ -201,6 +204,19 @@ class KeyDead(Exception):
     """Key is out of daily quota / invalid / no balance: stop using it this run."""
 
 
+class ModelDead(KeyDead):
+    """This model is unusable on this key right now: try the next model.
+    cooldown=None -> for the rest of this run (daily quota / not found); seconds -> temporary (overload, timeout)."""
+
+    def __init__(self, msg, cooldown=None, everyone=False):
+        super().__init__(msg)
+        self.cooldown, self.everyone = cooldown, everyone   # everyone=True: overloaded for all keys, not just this one
+
+
+class ModelNotFound(ModelDead):
+    """Model id does not exist / retired."""
+
+
 class FatalConfig(Exception):
     """Wrong model name / endpoint: retrying every chapter is pointless, stop the run."""
 
@@ -212,6 +228,8 @@ class Exhausted(Exception):
 class Pool:
     def __init__(self):
         self.dead, self.last, self.rr = set(), {}, {p: 0 for p in PROVIDERS}
+        self.model_cool = {}
+        self.dead_models, self.notfound = {}, set()   # (provider, key, model) -> unusable until time / (provider, model)
 
     def next(self, provider):
         keys = [k for k in KEYS.get(provider, []) if (provider, k) not in self.dead]
@@ -231,8 +249,8 @@ class Pool:
 POOL = Pool()
 
 
-def _post_gemini(key, system, user):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODELS['gemini']}:generateContent"
+def _post_gemini(key, system, user, model=None):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model or MODELS['gemini']}:generateContent"
     body = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -244,9 +262,9 @@ def _post_gemini(key, system, user):
     return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=240)
 
 
-def _post_deepseek(key, system, user):
+def _post_deepseek(key, system, user, model=None):
     body = {
-        "model": MODELS["deepseek"],
+        "model": model or MODELS["deepseek"],
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "response_format": {"type": "json_object"},
         "temperature": 0.2,
@@ -263,56 +281,83 @@ def _extract(provider, j):
     return json.loads(re.sub(r"^```(?:json)?|```$", "", text.strip()).strip())
 
 
-def request_json(provider, key, user):
+def request_json(provider, key, user, model=None):
+    model = model or MODELS[provider]
     post = _post_gemini if provider == "gemini" else _post_deepseek
-    timeouts = 0
-    for attempt in range(4):
+    timeouts, overloaded = 0, False
+    for attempt in range(3):
         POOL.pace(provider, key)
         try:
-            r = post(key, SYSTEM, user)
+            r = post(key, SYSTEM, user, model)
         except requests.exceptions.RequestException as e:      # timeout / connection reset
             timeouts += 1
-            log(f"{provider} request error ({type(e).__name__}), attempt {attempt + 1}/4")
-            if timeouts >= 2:                                    # slow key/model: try the next key
-                raise KeyDead(f"{provider} timing out")
+            log(f"{provider}/{model} request error ({type(e).__name__}), attempt {attempt + 1}/3")
+            if timeouts >= 2:
+                raise ModelDead("timing out", cooldown=600, everyone=True)
             time.sleep(10)
             continue
         if r.status_code == 200:
             return _extract(provider, r.json())
         low = r.text.lower()
         if r.status_code == 404:
-            raise FatalConfig(f"{provider} model '{MODELS[provider]}' not found/unavailable. "
-                              f"Set the {provider.upper()}_MODEL variable to a current model. {r.text[:200]}")
+            raise ModelNotFound(f"not found/retired. {' '.join(r.text.split())[:160]}")
         if r.status_code in (401, 402, 403):
-            raise KeyDead(f"{provider} HTTP {r.status_code}: {r.text[:150]}")
+            raise KeyDead(f"HTTP {r.status_code}: {r.text[:150]}")
         if r.status_code == 429 and ("perday" in low or "per day" in low or "daily" in low):
-            raise KeyDead(f"{provider} daily quota used")
+            raise ModelDead("daily quota used")
         if r.status_code in (429, 500, 502, 503, 504):
-            log(f"{provider} HTTP {r.status_code} (attempt {attempt + 1}/4): {' '.join(r.text.split())[:220]}")
-            time.sleep(min(90, 15 * 2 ** attempt))
+            overloaded = r.status_code != 429
+            log(f"{provider}/{model} HTTP {r.status_code} (attempt {attempt + 1}/3): {' '.join(r.text.split())[:200]}")
+            time.sleep(min(60, 10 * 2 ** attempt))
             continue
-        raise RuntimeError(f"{provider} HTTP {r.status_code}: {r.text[:300]}")
-    raise KeyDead(f"{provider} persistently rate-limited")
+        raise RuntimeError(f"{provider}/{model} HTTP {r.status_code}: {r.text[:300]}")
+    raise ModelDead("persistently rate-limited / overloaded", cooldown=600, everyone=overloaded)
 
 
 def generate(batch):
-    """batch: list of (id, mula). Returns (provider, {id: result})."""
+    """batch: list of (id, mula). Returns (provider, {id: result}). Per key: tries each model in MODEL_CHAIN
+    before moving to the next key; after all keys, the next provider."""
     payload = json.dumps({"languages": LANGS, "verses": [{"key": k, "mula": m} for k, m in batch]},
                          ensure_ascii=False)
     ids = dict(batch)
     for provider in PROVIDERS:
-        while True:
+        chain = MODEL_CHAIN[provider]
+        bad_output = False
+        while not bad_output:
             key = POOL.next(provider)
             if key is None:
                 break
-            try:
-                return provider, parse_validate(request_json(provider, key, payload), ids)
-            except KeyDead as e:
-                log("key retired:", e)
+            for model in chain:
+                if (POOL.dead_models.get((provider, key, model), 0) > time.time()
+                        or POOL.model_cool.get((provider, model), 0) > time.time()):
+                    continue
+                try:
+                    res = parse_validate(request_json(provider, key, payload, model), ids)
+                    for r in res.values():
+                        r["model"] = model
+                    return provider, res
+                except ModelDead as e:
+                    log(f"{provider}/{model} skipped on this key: {e}")
+                    until = time.time() + (e.cooldown or 10 ** 9)
+                    POOL.dead_models[(provider, key, model)] = until
+                    if e.everyone:
+                        POOL.model_cool[(provider, model)] = until
+                    if isinstance(e, ModelNotFound):
+                        POOL.notfound.add((provider, model))
+                        if all((provider, m) in POOL.notfound for m in chain):
+                            raise FatalConfig(f"None of the {provider} models exist: {chain}. "
+                                              f"Set {provider.upper()}_MODEL / {provider.upper()}_FALLBACK_MODELS to current model ids.")
+                except KeyDead as e:
+                    log("key retired:", e)
+                    POOL.dead.add((provider, key))
+                    break
+                except (ValueError, KeyError, IndexError, json.JSONDecodeError) as e:
+                    log(f"{provider}/{model} bad output ({e}); trying next provider")
+                    bad_output = True
+                    break
+            else:
+                log(f"key retired: all {provider} models unavailable on it")
                 POOL.dead.add((provider, key))
-            except (ValueError, KeyError, IndexError, json.JSONDecodeError) as e:
-                log(f"{provider} bad output ({e}); trying next provider")
-                break
     raise Exhausted()
 
 
@@ -333,7 +378,7 @@ def build_mutations(ch, units, results):
         providers.add(r["provider"])
         if r["flags"]:
             flagged += 1
-        meta = {"source": f"ai-{r['provider']}", "modelVersion": MODELS[r["provider"]],
+        meta = {"source": f"ai-{r['provider']}", "modelVersion": r.get("model") or MODELS[r["provider"]],
                 "reviewStatus": "unreviewed", "importedAt": now, "qualityFlags": r["flags"]}
         if not (u.get("sandhiviccheda") or "").strip():
             ensure[f"{base}.analysisMeta"] = {}
