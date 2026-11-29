@@ -262,7 +262,7 @@ def _post_gemini(key, system, user, model=None):
     level = E("GEMINI_THINKING_LEVEL")          # optional: minimal|low|medium|high (faster/cheaper when "low")
     if level and (model or MODELS["gemini"]) not in NO_THINKING:
         body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": level}
-    return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=240)
+    return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=int(E("GEMINI_TIMEOUT", "240")))
 
 
 def _post_deepseek(key, system, user, model=None):
@@ -310,8 +310,8 @@ def request_json(provider, key, user, model=None):
             raise ModelNotFound(f"not found/retired. {' '.join(r.text.split())[:160]}")
         if r.status_code in (401, 402, 403):
             raise KeyDead(f"HTTP {r.status_code}: {r.text[:150]}")
-        if r.status_code == 429 and ("perday" in low or "per day" in low or "daily" in low):
-            raise ModelDead("daily quota used")
+        if r.status_code == 429 and ("perday" in low or "per day" in low):
+            raise ModelDead(f"daily quota used: {' '.join(r.text.split())[:240]}")
         if r.status_code in (429, 500, 502, 503, 504):
             overloaded = r.status_code != 429
             log(f"{provider}/{model} HTTP {r.status_code} (attempt {attempt + 1}/3): {' '.join(r.text.split())[:200]}")
