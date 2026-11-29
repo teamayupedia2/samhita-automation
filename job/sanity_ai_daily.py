@@ -386,6 +386,7 @@ def request_json(provider, key, user, model=None):
 
 
 FOREVER = 10 ** 9
+MAX_BAD = int(E("MAX_BAD_OUTPUTS", "6"))            # unusable AI answers tolerated per batch
 MAX_WAIT = int(E("OVERLOAD_WAIT_MINUTES", "30")) * 60     # total time per run to wait out temporary overload
 
 
@@ -401,6 +402,7 @@ def generate(batch):
     payload = json.dumps({"languages": LANGS, "verses": [{"key": k, "mula": m} for k, m in batch]},
                          ensure_ascii=False)
     ids = dict(batch)
+    bad = 0
     while True:
         soonest = None
         for provider in PROVIDERS:
@@ -441,9 +443,13 @@ def generate(batch):
                         POOL.dead.add((provider, key))
                         break
                     except (ValueError, KeyError, IndexError, json.JSONDecodeError) as e:
-                        log(f"??  {klabel(provider, key)} / {model} bad output ({e}); trying next provider")
-                        bad_output = True
-                        break
+                        # model answered, but the JSON was broken/incomplete: try again elsewhere, do not abort
+                        _stat(provider, key, model, False)
+                        bad += 1
+                        log(f"??  {klabel(provider, key)} / {model} unusable answer ({' '.join(str(e).split())[:90]}); "
+                            f"retrying elsewhere ({bad}/{MAX_BAD})")
+                        if bad >= MAX_BAD:
+                            raise RuntimeError(f"AI gave unusable output {bad} times for one batch; chapter skipped for now")
                 else:
                     waits = [_unusable_for(provider, key, m) for m in chain]
                     temp = [w for w in waits if w < FOREVER / 2]
@@ -651,7 +657,7 @@ def main():
             if r:
                 done.append(r)
         except Exhausted:
-            log("all keys/providers out of quota for today; stopping (progress is cached)")
+            log("no key/model could answer (daily quota used up, or Google overloaded for too long); stopping. Progress is cached.")
             break
         except FatalConfig as e:
             log("FATAL:", e)
