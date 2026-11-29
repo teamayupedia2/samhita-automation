@@ -275,7 +275,7 @@ COOLDOWN = int(E("OVERLOAD_COOLDOWN_SECONDS", "60"))   # how long an overloaded 
 class Pool:
     def __init__(self):
         self.dead, self.last, self.rr = set(), {}, {p: 0 for p in PROVIDERS}
-        self.model_cool, self.waited = {}, 0.0
+        self.model_cool, self.waited, self.fails = {}, 0.0, {}   # fails: consecutive overloads per (provider, model)
         self.dead_models, self.notfound = {}, set()   # (provider, key, model) -> unusable until time / (provider, model)
 
     def next(self, provider):
@@ -416,12 +416,17 @@ def generate(batch):
                         for r in res.values():
                             r["model"] = model
                         _stat(provider, key, model, True)
+                        POOL.fails[(provider, model)] = 0
                         log(f"OK  {klabel(provider, key)} / {model}: {len(batch)} verses in {time.time() - t0:.0f}s")
                         return provider, res
                     except ModelDead as e:
                         _stat(provider, key, model, False)
                         log(f"--  {klabel(provider, key)} / {model} skipped: {e}")
-                        until = time.time() + (e.cooldown or FOREVER)
+                        if e.cooldown:                          # back off: 1x, 2x, 4x ... up to 15 min while it keeps failing
+                            n = POOL.fails[(provider, model)] = POOL.fails.get((provider, model), 0) + 1
+                            until = time.time() + min(e.cooldown * 2 ** (n - 1), 900)
+                        else:
+                            until = time.time() + FOREVER
                         POOL.dead_models[(provider, key, model)] = until
                         if e.everyone and len(chain) > 1:      # overloaded for all keys: let the next model take over
                             POOL.model_cool[(provider, model)] = until
