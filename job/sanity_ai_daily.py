@@ -47,7 +47,27 @@ from pathlib import Path
 
 import requests
 
-E = os.environ.get
+def _load_settings_file():
+    """job/settings.env (NAME=value lines) fills in anything not already set in the environment."""
+    f = Path(os.environ.get("SETTINGS_FILE") or Path(__file__).with_name("settings.env"))
+    if not f.is_file():
+        return
+    for line in f.read_text("utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip("\"'")
+        if k and not os.environ.get(k):            # real environment variables (secrets) win
+            os.environ[k] = v
+
+
+_load_settings_file()
+
+
+def E(name, default=None):
+    v = os.environ.get(name)
+    return v if v not in (None, "") else default
 
 
 def _split(v):

@@ -23,8 +23,11 @@ Q = f"""{{"queue": *[_type == "chapter" && aiBatch.reviewStatus == "unreviewed" 
 
 
 def main():
-    if not (EVO and INSTANCE and KEY and NUMBERS and APP):
-        sys.exit("Set EVOLUTION_URL, EVOLUTION_INSTANCE, EVOLUTION_APIKEY, REVIEWER_NUMBERS and APP_URL")
+    if not EVO:
+        log("whatsapp: EVOLUTION_URL not set in job/settings.env, skipping (n8n or email handles notification)")
+        return
+    if not (INSTANCE and KEY and NUMBERS and APP):
+        sys.exit("Set EVOLUTION_INSTANCE, REVIEWER_NUMBERS, APP_URL in job/settings.env and the EVOLUTION_APIKEY secret")
     res = groq(Q)
     queue = res["queue"]
     if not queue:
