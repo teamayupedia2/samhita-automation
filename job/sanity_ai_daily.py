@@ -249,6 +249,9 @@ class Pool:
 POOL = Pool()
 
 
+NO_THINKING = set()      # models that rejected the thinking setting: retried without it
+
+
 def _post_gemini(key, system, user, model=None):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model or MODELS['gemini']}:generateContent"
     body = {
@@ -256,8 +259,8 @@ def _post_gemini(key, system, user, model=None):
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    level = E("GEMINI_THINKING_LEVEL")          # optional: low | medium | high (faster/cheaper when "low")
-    if level:
+    level = E("GEMINI_THINKING_LEVEL")          # optional: minimal|low|medium|high (faster/cheaper when "low")
+    if level and (model or MODELS["gemini"]) not in NO_THINKING:
         body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": level}
     return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=240)
 
@@ -299,6 +302,10 @@ def request_json(provider, key, user, model=None):
         if r.status_code == 200:
             return _extract(provider, r.json())
         low = r.text.lower()
+        if r.status_code == 400 and provider == "gemini" and "thinking" in low and model not in NO_THINKING:
+            NO_THINKING.add(model)
+            log(f"{provider}/{model} does not accept GEMINI_THINKING_LEVEL; retrying without it")
+            continue
         if r.status_code == 404:
             raise ModelNotFound(f"not found/retired. {' '.join(r.text.split())[:160]}")
         if r.status_code in (401, 402, 403):
