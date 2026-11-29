@@ -238,6 +238,9 @@ def _post_gemini(key, system, user):
         "contents": [{"role": "user", "parts": [{"text": user}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
+    level = E("GEMINI_THINKING_LEVEL")          # optional: low | medium | high (faster/cheaper when "low")
+    if level:
+        body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": level}
     return requests.post(url, headers={"x-goog-api-key": key}, json=body, timeout=240)
 
 
@@ -262,9 +265,18 @@ def _extract(provider, j):
 
 def request_json(provider, key, user):
     post = _post_gemini if provider == "gemini" else _post_deepseek
+    timeouts = 0
     for attempt in range(4):
         POOL.pace(provider, key)
-        r = post(key, SYSTEM, user)
+        try:
+            r = post(key, SYSTEM, user)
+        except requests.exceptions.RequestException as e:      # timeout / connection reset
+            timeouts += 1
+            log(f"{provider} request error ({type(e).__name__}), attempt {attempt + 1}/4")
+            if timeouts >= 2:                                    # slow key/model: try the next key
+                raise KeyDead(f"{provider} timing out")
+            time.sleep(10)
+            continue
         if r.status_code == 200:
             return _extract(provider, r.json())
         low = r.text.lower()
@@ -272,10 +284,11 @@ def request_json(provider, key, user):
             raise FatalConfig(f"{provider} model '{MODELS[provider]}' not found/unavailable. "
                               f"Set the {provider.upper()}_MODEL variable to a current model. {r.text[:200]}")
         if r.status_code in (401, 402, 403):
-            raise KeyDead(f"{provider} HTTP {r.status_code}")
+            raise KeyDead(f"{provider} HTTP {r.status_code}: {r.text[:150]}")
         if r.status_code == 429 and ("perday" in low or "per day" in low or "daily" in low):
             raise KeyDead(f"{provider} daily quota used")
         if r.status_code in (429, 500, 502, 503, 504):
+            log(f"{provider} HTTP {r.status_code} (attempt {attempt + 1}/4): {' '.join(r.text.split())[:220]}")
             time.sleep(min(90, 15 * 2 ** attempt))
             continue
         raise RuntimeError(f"{provider} HTTP {r.status_code}: {r.text[:300]}")
