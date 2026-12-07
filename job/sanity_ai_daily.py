@@ -92,6 +92,10 @@ MODEL_CHAIN = {"gemini": [MODELS["gemini"]] + [m for m in _split(E("GEMINI_FALLB
 RPM = {"gemini": int(E("GEMINI_RPM", "5")), "deepseek": int(E("DEEPSEEK_RPM", "30"))}
 GEMINI_RPD = int(E("GEMINI_RPD", "0"))           # per key/project, from AI Studio > Rate limit
 CACHE = Path(E("CACHE_DIR", ".ai_cache"))
+WRITE_CHUNK = int(E("WRITE_CHUNK_UNITS", "100"))      # units per Sanity write (Sanity rejects bodies > 4 MB)
+# REDO_SOURCE=ayureader -> ALSO regenerate (overwrite) translations whose author, and sandhi/anvaya whose
+# meta.source, contain this text (case-insensitive). Empty = normal mode (only empty fields are filled).
+REDO = re.sub(r"[^a-z0-9 _.-]", "", (E("REDO_SOURCE", "") or "").lower()).strip()
 
 # Thresholds calibrated on the 20 hand-verified verses (sandhi 0.98-1.06, anvaya 0.94-1.13).
 SANDHI_RATIO = (0.90, 1.20)
@@ -122,28 +126,51 @@ def groq(query, params=None):
 
 def mutate(mutations):
     r = requests.post(f"{_api()}/data/mutate/{DATASET}", headers=_auth(),
-                      json={"mutations": mutations}, timeout=120)
+                      json={"mutations": mutations}, timeout=300)
     if r.status_code >= 400:
         raise RuntimeError(f"Sanity mutate {r.status_code}: {r.text[:400]}")
 
 
 EMPTY = '(!defined({f}) || {f} == "")'
 _NEED = 'defined(mula) && mula != "" && (' + EMPTY.format(f="sandhiviccheda") + " || " + EMPTY.format(f="anvaya") + ")"
+if REDO:
+    _NEED = ('defined(mula) && mula != "" && ((' + EMPTY.format(f="sandhiviccheda") + " || " + EMPTY.format(f="anvaya") + ")"
+             + f' || count(translations[lower(author) match "*{REDO}*"]) > 0'
+             + f' || lower(analysisMeta.source) match "*{REDO}*" || lower(anvayaMeta.source) match "*{REDO}*")')
 PENDING_Q = f"""*[_type == "chapter" && !(_id in path("drafts.**")) {('&& (' + EXTRA_FILTER + ')') if EXTRA_FILTER else ''}]
  {{_id, title, samhitaCode, sthana, chapter,
    "units": count(verses[coalesce(isGrouped, false) == false && {_NEED}]) + count(groups[{_NEED}])}}
  [units > 0] | order(samhitaCode asc, sthana asc, chapter asc)"""
 
-CHAPTER_Q = """*[_id == $id][0]{_id, _rev, title,
+_UNIT_FIELDS = "mula, sandhiviccheda, anvaya, analysisMeta{source}, anvayaMeta{source}, translations[]{_key, language, author}"
+CHAPTER_Q = f"""*[_id == $id][0]{{_id, _rev, title,
  "hasDraft": count(*[_id == "drafts." + ^._id]) > 0,
- verses[]{_key, citation, verseNumber, isGrouped, mula, sandhiviccheda, anvaya, translations[]{language}},
- groups[]{_key, citation, mula, sandhiviccheda, anvaya, translations[]{language}}}"""
+ verses[]{{_key, citation, verseNumber, isGrouped, {_UNIT_FIELDS}}},
+ groups[]{{_key, citation, {_UNIT_FIELDS}}}}}"""
+
+
+def _is_redo_src(text):
+    return bool(REDO) and REDO in (text or "").lower()
+
+
+def redo_translation(t):
+    return _is_redo_src(t.get("author"))
+
+
+def redo_sandhi(u):
+    return _is_redo_src((u.get("analysisMeta") or {}).get("source"))
+
+
+def redo_anvaya(u):
+    return _is_redo_src((u.get("anvayaMeta") or {}).get("source"))
 
 
 def needs(u):
-    return bool((u.get("mula") or "").strip()) and not (
-        (u.get("sandhiviccheda") or "").strip() and (u.get("anvaya") or "").strip()
-    )
+    if not (u.get("mula") or "").strip():
+        return False
+    if not ((u.get("sandhiviccheda") or "").strip() and (u.get("anvaya") or "").strip()):
+        return True
+    return bool(REDO) and (redo_sandhi(u) or redo_anvaya(u) or any(redo_translation(t) for t in (u.get("translations") or [])))
 
 
 # ------------------------------------------------------------------ PROMPT
@@ -251,6 +278,8 @@ def klabel(provider, key):
     return f"{provider} key {ks.index(key) + 1}/{len(ks)}" if key in ks else provider
 
 
+CUR = {}        # active task: system prompt, answer parser, payload builder (set in the __main__ section below)
+
 STATS = {}      # (provider, key number, model) -> [ok, failed]
 
 
@@ -348,7 +377,7 @@ def request_json(provider, key, user, model=None):
     for attempt in range(3):
         POOL.pace(provider, key)
         try:
-            r = post(key, SYSTEM, user, model)
+            r = post(key, CUR["system"], user, model)
         except requests.exceptions.RequestException as e:      # timeout / connection reset
             timeouts += 1
             log(f"{who}: {type(e).__name__} (no answer in {E('GEMINI_TIMEOUT', '240')}s), attempt {attempt + 1}/3")
@@ -399,8 +428,7 @@ def generate(batch):
     """batch: list of (id, mula). Returns (provider, {id: result}).
     Per key: tries each model of MODEL_CHAIN before moving to the next key. If everything is only
     TEMPORARILY unavailable (overload / per-minute limits) it waits and retries instead of giving up."""
-    payload = json.dumps({"languages": LANGS, "verses": [{"key": k, "mula": m} for k, m in batch]},
-                         ensure_ascii=False)
+    payload = CUR["payload"](batch)
     ids = dict(batch)
     bad = 0
     while True:
@@ -414,7 +442,7 @@ def generate(batch):
                         continue
                     t0 = time.time()
                     try:
-                        res = parse_validate(request_json(provider, key, payload, model), ids)
+                        res = CUR["parse"](request_json(provider, key, payload, model), ids)
                         for r in res.values():
                             r["model"] = model
                         _stat(provider, key, model, True)
@@ -476,49 +504,74 @@ def _cache_path(cid):
     return CACHE / (re.sub(r"[^\w.-]", "_", cid) + ".json")
 
 
-def build_mutations(ch, units, results):
-    """Fill EMPTY fields only. units: [(id, kind, unit)], results: {id: result}."""
+def build_mutations(ch, units, results, rev=None, batch_meta=None):
+    """Fill EMPTY fields (and, in REDO mode, overwrite fields from REDO_SOURCE).
+    units: [(id, kind, unit)], results: {id: result}. rev: _rev for ifRevisionID (first write only)."""
     now = datetime.now(timezone.utc).isoformat()
     cid, ensure, sets, inserts = ch["_id"], {}, {}, []
-    flagged, providers = 0, set()
+    flagged = 0
     for uid, kind, u in units:
         r = results[uid]
         base = f'{kind}[_key=="{u["_key"]}"]'
-        providers.add(r["provider"])
         if r["flags"]:
             flagged += 1
         meta = {"source": f"ai-{r['provider']}", "modelVersion": r.get("model") or MODELS[r["provider"]],
                 "reviewStatus": "unreviewed", "importedAt": now, "qualityFlags": r["flags"]}
-        if not (u.get("sandhiviccheda") or "").strip():
+        if not (u.get("sandhiviccheda") or "").strip() or redo_sandhi(u):
             ensure[f"{base}.analysisMeta"] = {}
             sets[f"{base}.sandhiviccheda"] = r["sandhiviccheda"]
             for k, v in meta.items():
                 sets[f"{base}.analysisMeta.{k}"] = v
-        if not (u.get("anvaya") or "").strip():
+        if not (u.get("anvaya") or "").strip() or redo_anvaya(u):
             ensure[f"{base}.anvayaMeta"] = {}
             sets[f"{base}.anvaya"] = r["anvaya"]
             for k, v in meta.items():
                 if k != "modelVersion":
                     sets[f"{base}.anvayaMeta.{k}"] = v
-        have = {t.get("language") for t in (u.get("translations") or [])}
+        existing = u.get("translations") or []
+        have = {t.get("language") for t in existing}
+        for t in existing:                                   # REDO: overwrite the scraped translation in place
+            lang = t.get("language")
+            if redo_translation(t) and lang in LANGS and r["translations"].get(lang) and t.get("_key"):
+                tb = f'{base}.translations[_key=="{t["_key"]}"]'
+                sets[f"{tb}.text"] = r["translations"][lang]
+                sets[f"{tb}.author"] = f"AI ({r['provider']})"
         items = [{"_key": uuid.uuid4().hex[:12], "_type": "translation", "language": lang,
                   "author": f"AI ({r['provider']})", "text": txt}
                  for lang, txt in r["translations"].items() if lang in LANGS and lang not in have]
         if items:
             ensure[f"{base}.translations"] = []
             inserts.append({"patch": {"id": cid, "insert": {"after": f"{base}.translations[-1]", "items": items}}})
-    batch_meta = {"generatedAt": now, "units": len(units), "flagged": flagged,
-                  "provider": ",".join(sorted(providers)), "reviewStatus": "unreviewed"}
-    # ifRevisionID makes the whole write fail if someone edited the chapter meanwhile.
     muts = []
+    first = {"id": cid, "ifRevisionID": rev} if rev else {"id": cid}   # revision check only on the first write
     if ensure:
-        muts.append({"patch": {"id": cid, "ifRevisionID": ch["_rev"], "setIfMissing": ensure}})
-        muts.append({"patch": {"id": cid, "set": sets}})
-    else:
-        muts.append({"patch": {"id": cid, "ifRevisionID": ch["_rev"], "set": sets}})
+        muts.append({"patch": {**first, "setIfMissing": ensure}})
+        if sets:
+            muts.append({"patch": {"id": cid, "set": sets}})
+    elif sets:
+        muts.append({"patch": {**first, "set": sets}})
     muts += inserts
-    muts.append({"patch": {"id": cid, "set": {"aiBatch": batch_meta}}})
+    if batch_meta:
+        muts.append({"patch": {"id": cid, "set": {"aiBatch": batch_meta}}})
     return muts, flagged
+
+
+def write_chapter(ch, units, results):
+    """Write in chunks of WRITE_CHUNK units: one huge mutation (1000+ verses) exceeds Sanity's 4 MB limit.
+    Already-written units stop matching `needs`, so a failed chunk is simply retried next run."""
+    now = datetime.now(timezone.utc).isoformat()
+    total_flagged = sum(1 for uid, _, _ in units if results[uid]["flags"])
+    providers = sorted({results[uid]["provider"] for uid, _, _ in units})
+    batch_meta = {"generatedAt": now, "units": len(units), "flagged": total_flagged,
+                  "provider": ",".join(providers), "reviewStatus": "unreviewed"}
+    chunks = [units[i:i + WRITE_CHUNK] for i in range(0, len(units), WRITE_CHUNK)]
+    for n, part in enumerate(chunks, 1):
+        last = n == len(chunks)
+        muts, _ = build_mutations(ch, part, results, rev=ch["_rev"] if n == 1 else None,
+                                  batch_meta=batch_meta if last else None)
+        mutate(muts)
+        log(f"  wrote part {n}/{len(chunks)} ({len(part)} units)")
+    return total_flagged
 
 
 def run_chapter(cid):
@@ -529,7 +582,7 @@ def run_chapter(cid):
     units = [(f"verses:{v['_key']}", "verses", v) for v in (ch.get("verses") or [])
              if not v.get("isGrouped") and needs(v)]
     units += [(f"groups:{g['_key']}", "groups", g) for g in (ch.get("groups") or []) if needs(g)]
-    cp = _cache_path(cid)
+    cp = _cache_path(cid + (".redo" if REDO else ""))
     cache = json.loads(cp.read_text("utf-8")) if cp.exists() else {}
     todo = [x for x in units if x[0] not in cache]
     log(f"{ch['title']}: {len(units)} units, {len(todo)} to generate")
@@ -540,11 +593,173 @@ def run_chapter(cid):
             r["provider"] = provider
             cache[uid] = r
         cp.write_text(json.dumps(cache, ensure_ascii=False), "utf-8")   # survive quota stops
-    muts, flagged = build_mutations(ch, units, cache)
-    mutate(muts)
+    flagged = write_chapter(ch, units, cache)
     cp.unlink(missing_ok=True)
     log(f"  written live: {len(units)} units, {flagged} flagged")
     return {"id": cid, "title": ch["title"], "units": len(units), "flagged": flagged}
+
+
+# ------------------------------------------------------------------ TEEKA (commentary) TRANSLATION
+# Verse/group -> teekas[] -> translations[]. Field names are auto-detected; override with the env vars below
+# (run `python job/sanity_ai_daily.py --teeka-inspect` to see the real field names).
+TEEKA_ARRAY = E("TEEKA_ARRAY", "teekas")
+TEEKA_TRANS_FIELD = E("TEEKA_TRANS_FIELD", "translations")
+TEEKA_TEXT_FIELD = E("TEEKA_TEXT_FIELD", "")          # empty = auto: longest Devanagari text field
+TEEKA_BATCH = int(E("TEEKA_BATCH", "3"))              # max teekas per AI request
+TEEKA_BATCH_CHARS = int(E("TEEKA_BATCH_CHARS", "3500"))  # ...and max Devanagari characters per request
+_DEVA = re.compile(r"[\u0900-\u097F]")
+_SKIP_FIELD = re.compile(r"vivechan|note|name|author|iast|roman|translit|translation", re.I)
+
+TEEKA_SYSTEM = """You are an expert in Sanskrit and in Ayurvedic commentary literature (teekas) on the Samhitas.
+You receive Sanskrit commentary passages (Devanagari). Each comes with the mula (root verse) it comments on, for context only.
+For every passage return a faithful translation into each requested language:
+  - Translate the WHOLE commentary text, sentence by sentence. Do not summarise, shorten, explain or add anything.
+  - Keep quoted words of the mula recognisable (give their meaning in the translation, keep the Sanskrit in brackets
+    only when it is a technical term that has no clear equivalent, e.g. vata (वात), ojas).
+  - Keep the commentator's structure: statements such as "iti", "athava", "tatha" become natural connectives.
+  - English: clear scholarly English. Hindi: clear, standard Hindi in Devanagari (not Hinglish).
+  - uncertain: true if the passage is corrupt/ambiguous or you are unsure of the meaning, otherwise false.
+Return ONLY JSON: {"results":[{"key":"...","translations":{"English":"...","Hindi":"..."},"uncertain":false}]}"""
+
+
+def teeka_text(t):
+    """Devanagari text of a teeka object (explicit field, else auto-detected)."""
+    if TEEKA_TEXT_FIELD:
+        return (t.get(TEEKA_TEXT_FIELD) or "").strip()
+    best = ""
+    for k, v in t.items():
+        if isinstance(v, str) and not k.startswith("_") and not _SKIP_FIELD.search(k) and len(_DEVA.findall(v)) > len(_DEVA.findall(best)):
+            best = v
+    return best.strip()
+
+
+def teeka_needs(t):
+    have = {x.get("language") for x in (t.get(TEEKA_TRANS_FIELD) or []) if (x.get("text") or "").strip()}
+    return bool(teeka_text(t)) and any(l not in have for l in LANGS)
+
+
+def teeka_payload(batch):
+    return json.dumps({"languages": LANGS, "teekas": [{"key": k, "mula": m, "teeka": t} for k, (m, t) in batch]},
+                      ensure_ascii=False)
+
+
+def teeka_parse(data, ids):
+    rows = {r.get("key"): r for r in (data.get("results") or []) if isinstance(r, dict)}
+    out = {}
+    for key, (mula, text) in ids.items():
+        r = rows.get(key)
+        if not r:
+            raise ValueError(f"missing result for {key}")
+        tr = r.get("translations") if isinstance(r.get("translations"), dict) else {}
+        tr = {k: str(v).strip() for k, v in tr.items() if str(v).strip()}
+        for lang in LANGS:
+            if lang not in tr:
+                raise ValueError(f"no {lang} translation for {key}")
+        flags, src = [], len(_DEVA.findall(text)) or 1
+        for lang, txt in tr.items():
+            ratio = len(txt) / src
+            if not 0.5 <= ratio <= 6:
+                flags.append(f"{lang.lower()}-length")
+            dev = len(_DEVA.findall(txt)) / max(len(txt), 1)
+            if lang == "English" and dev > 0.25:
+                flags.append("english-has-devanagari")
+            if lang == "Hindi" and dev < 0.5:
+                flags.append("hindi-not-devanagari")
+        if r.get("uncertain"):
+            flags.append("ai-uncertain")
+        out[key] = {"translations": tr, "flags": flags}
+    return out
+
+
+TEEKA_LIST_Q = """*[_type == "chapter" && !(_id in path("drafts.**")) %s]
+ {_id, title, samhitaCode, sthana, chapter,
+  "n": count(verses[count(%s) > 0]) + count(groups[count(%s) > 0])}[n > 0]
+ | order(samhitaCode asc, sthana asc, chapter asc)""" % ("%s", TEEKA_ARRAY, TEEKA_ARRAY)
+TEEKA_CHAPTER_Q = """*[_id == $id][0]{_id, _rev, title,
+ "hasDraft": count(*[_id == "drafts." + ^._id]) > 0,
+ verses[]{_key, mula, %(a)s[]}, groups[]{_key, mula, %(a)s[]}}""" % {"a": TEEKA_ARRAY}
+
+
+def teeka_chapters():
+    extra = f"&& ({EXTRA_FILTER})" if EXTRA_FILTER else ""
+    return groq(TEEKA_LIST_Q % extra)
+
+
+def teeka_units(ch):
+    """[(id, kind, parent, teeka)] of teekas that still lack a translation."""
+    out = []
+    for kind in ("verses", "groups"):
+        for p in (ch.get(kind) or []):
+            for t in (p.get(TEEKA_ARRAY) or []):
+                if t.get("_key") and teeka_needs(t):
+                    out.append((f"teeka:{p['_key']}:{t['_key']}", kind, p, t))
+    return out
+
+
+def teeka_mutations(ch, units, results, rev=None):
+    cid, ensure, inserts = ch["_id"], {}, []
+    for uid, kind, p, t in units:
+        r = results[uid]
+        base = f'{kind}[_key=="{p["_key"]}"].{TEEKA_ARRAY}[_key=="{t["_key"]}"].{TEEKA_TRANS_FIELD}'
+        have = {x.get("language") for x in (t.get(TEEKA_TRANS_FIELD) or []) if (x.get("text") or "").strip()}
+        items = [{"_key": uuid.uuid4().hex[:12], "_type": "translation", "language": lang,
+                  "author": f"AI ({r['provider']})", "text": txt}
+                 for lang, txt in r["translations"].items() if lang in LANGS and lang not in have]
+        if items:
+            ensure[base] = []
+            inserts.append({"patch": {"id": cid, "insert": {"after": f"{base}[-1]", "items": items}}})
+    if not inserts:
+        return []
+    first = {"id": cid, "ifRevisionID": rev} if rev else {"id": cid}
+    return [{"patch": {**first, "setIfMissing": ensure}}] + inserts
+
+
+def run_teeka_chapter(cid):
+    ch = groq(TEEKA_CHAPTER_Q, {"id": cid})
+    if ch.get("hasDraft"):
+        log(f"skip {ch['title']}: open Studio draft")
+        return None
+    units = teeka_units(ch)
+    cp = _cache_path(cid + ".teeka")
+    cache = json.loads(cp.read_text("utf-8")) if cp.exists() else {}
+    todo = [x for x in units if x[0] not in cache]
+    log(f"{ch['title']}: {len(units)} teekas to translate, {len(todo)} to generate")
+    i = 0
+    while i < len(todo):
+        part, chars = [], 0
+        while i < len(todo) and len(part) < TEEKA_BATCH and (not part or chars + len(teeka_text(todo[i][3])) <= TEEKA_BATCH_CHARS):
+            part.append(todo[i])
+            chars += len(teeka_text(todo[i][3]))
+            i += 1
+        provider, res = generate([(uid, (p.get("mula") or "", teeka_text(t))) for uid, _, p, t in part])
+        for uid, r in res.items():
+            r["provider"] = provider
+            cache[uid] = r
+        cp.write_text(json.dumps(cache, ensure_ascii=False), "utf-8")
+    flagged = sum(1 for uid, *_ in units if cache[uid]["flags"])
+    for n in range(0, len(units), WRITE_CHUNK):
+        muts = teeka_mutations(ch, units[n:n + WRITE_CHUNK], cache, rev=ch["_rev"] if n == 0 else None)
+        if muts:
+            mutate(muts)
+            log(f"  wrote teekas {n + 1}-{min(n + WRITE_CHUNK, len(units))}")
+    cp.unlink(missing_ok=True)
+    log(f"  written live: {len(units)} teeka translations, {flagged} flagged")
+    return {"id": cid, "title": ch["title"], "units": len(units), "flagged": flagged}
+
+
+def teeka_inspect():
+    for c in teeka_chapters():
+        ch = groq(TEEKA_CHAPTER_Q, {"id": c["_id"]})
+        for kind in ("verses", "groups"):
+            for p in (ch.get(kind) or []):
+                for t in (p.get(TEEKA_ARRAY) or []):
+                    short = {k: (v[:60] + "...") if isinstance(v, str) and len(v) > 60 else v for k, v in t.items()}
+                    print(f"chapter: {c['title']}  ({kind[:-1]} {p['_key']})")
+                    print(json.dumps(short, ensure_ascii=False, indent=2))
+                    print("\nDevanagari text field used:", TEEKA_TEXT_FIELD or "(auto)", "->", repr(teeka_text(t)[:80]))
+                    print("translations field:", TEEKA_TRANS_FIELD, "| teeka array:", TEEKA_ARRAY)
+                    return
+    print("No teekas found (check TEEKA_ARRAY).")
 
 
 # ------------------------------------------------------------------ PLAN
@@ -627,11 +842,18 @@ def ping_n8n(done):
         log("n8n webhook failed:", e)
 
 
+CUR.update(system=SYSTEM, parse=parse_validate,
+           payload=lambda batch: json.dumps({"languages": LANGS, "verses": [{"key": k, "mula": m} for k, m in batch]},
+                                            ensure_ascii=False))
+
+
 # ------------------------------------------------------------------ MAIN
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plan", action="store_true")
     ap.add_argument("--run", action="store_true")
+    ap.add_argument("--teeka", action="store_true", help="translate teeka (commentary) texts instead of verses")
+    ap.add_argument("--teeka-inspect", action="store_true", help="print the field names of one teeka and exit")
     ap.add_argument("--notify-only", action="store_true")
     ap.add_argument("--no-notify", action="store_true", help="skip the email step (use n8n/WhatsApp instead)")
     ap.add_argument("--max-chapters", type=int, default=int(E("MAX_CHAPTERS_PER_RUN", "0")))
@@ -639,6 +861,8 @@ def main():
     a = ap.parse_args()
     if not (PROJECT and TOKEN):
         sys.exit("Set SANITY_PROJECT_ID and SANITY_TOKEN")
+    if a.teeka_inspect:
+        return teeka_inspect()
     if a.plan:
         return plan()
     if a.notify_only:
@@ -648,12 +872,18 @@ def main():
     log("config: " + " | ".join(f"{p}: {len(KEYS[p])} key(s), models {MODEL_CHAIN[p]}" for p in PROVIDERS)
         + f" | batch {BATCH} | languages {LANGS} | thinking {E('GEMINI_THINKING_LEVEL') or 'default'}"
         + f" | timeout {E('GEMINI_TIMEOUT', '240')}s | rpm/key {RPM['gemini']}")
-    done = []
-    for c in groq(PENDING_Q):
+    if REDO:
+        log(f"REDO mode: regenerating fields whose source/author contains '{REDO}'")
+    teeka_mode = a.teeka or E("TEEKA_MODE") == "1"
+    if teeka_mode:
+        CUR.update(system=TEEKA_SYSTEM, parse=teeka_parse, payload=teeka_payload)
+        log(f"TEEKA mode: translating commentaries into {LANGS}")
+    done, failed = [], []
+    for c in (teeka_chapters() if teeka_mode else groq(PENDING_Q)):
         if a.max_chapters and len(done) >= a.max_chapters:
             break
         try:
-            r = run_chapter(c["_id"])
+            r = (run_teeka_chapter if teeka_mode else run_chapter)(c["_id"])
             if r:
                 done.append(r)
         except Exhausted:
@@ -664,11 +894,15 @@ def main():
             sys.exit(1)
         except Exception as e:                       # one bad chapter must not stop the rest
             log(f"chapter {c['title']} failed: {e}")
+            failed.append(c["title"])
     log(f"chapters completed this run: {len(done)}")
     print_stats()
-    if not a.no_notify:
+    if not a.no_notify and not teeka_mode:
         notify(a.review_chapters, done)
     ping_n8n(done)
+    if failed:
+        log(f"{len(failed)} chapter(s) FAILED: {failed}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
