@@ -14,6 +14,19 @@ on:
     - cron: "30 17 * * *"
     - cron: "30 21 * * *"
   workflow_dispatch:           # "Run workflow" button for a manual test
+    inputs:
+      redo_source:
+        description: 'Redo mode: regenerate fields whose author/source contains this text (e.g. ayureader). Leave empty for normal run.'
+        required: false
+        default: ''
+      teeka:
+        description: 'Translate teeka (commentary) texts instead of verses'
+        type: boolean
+        default: false
+      chapter_filter:
+        description: 'Optional GROQ filter, e.g. samhitaCode == "AH"'
+        required: false
+        default: ''
 
 concurrency:
   group: samhita-daily
@@ -25,6 +38,9 @@ jobs:
     timeout-minutes: 180       # safety cap per run (GitHub's hard limit is 360)
     env:
       CACHE_DIR: ${{ github.workspace }}/.ai_cache
+      TEEKA_MODE: ${{ github.event.inputs.teeka == 'true' && '1' || '' }}
+      REDO_SOURCE: ${{ github.event.inputs.redo_source }}
+      CHAPTER_FILTER: ${{ github.event.inputs.chapter_filter }}
       SANITY_PROJECT_ID: ${{ secrets.SANITY_PROJECT_ID }}
       SANITY_TOKEN: ${{ secrets.SANITY_TOKEN }}
       GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
